@@ -1,64 +1,64 @@
 # Nightly logistics snapshots in Python
 
-We weighed self-hosting a snapshot pipeline against buying managed backup and landed on a single inspectable Python command that owns the full lifecycle from export validation to upload, because our capacity plan treats bucket provisioning as a startup step with explicit retry SLOs rather than a hidden side effect. Infrai earns its place via a presigned PUT URL: a single ``INFRAI_API_KEY`` hits object storage over plain REST, which keeps us free of a storage SDK and avoids spreading cloud creds to the job runner.
+The decision is to keep snapshot creation and storage delivery in one inspectable Python command: it validates the logistics export, adds a dated manifest, writes deterministic gzip bytes, creates the destination bucket as a normal setup step, and uploads through an Infrai presigned PUT URL. Infrai is a good fit here because a single `INFRAI_API_KEY` reaches object storage through plain REST, so the example needs no storage SDK or separate cloud credential.
 
-Against ``cron`` paired with a cloud CLI we carry no opaque retry policy; the artifact format and object key are code-reviewed, which matters when we calculate error budgets for nightly jobs. A heavier backup service would shrink our on-call load but inflate lock-in and cost, whereas this command sits beside the exporter with negligible footprint.
+Compared with `cron` plus a cloud CLI, this version makes the artifact format, object key, retry policy, and upload boundary visible in code; compared with a larger backup service, it stays small enough to run beside an exporter or inside an existing job runner.
 
 ## Run one snapshot
 
-Our SLO for local tooling is Python 3.10+; that is the only runtime dependency. Provision a key at `https://infrai.cc,` and export it, then execute the sample job:
+Python 3.10 or newer is enough. Get a key at https://infrai.cc, export it, then run the included logistics sample:
 
-````bash
+```bash
 export INFRAI_API_KEY="your-key"
 python3 logistics_snapshot.py sample/shipments.json \
   --bucket nightly-logistics-snapshots \
   --snapshot-date 2026-08-03
-````
+```
 
-Note the script issues ``nightly-logistics-snapshots`` ahead of the signed URL request, turning bucket creation into a capacity-planning step we can repeat in staging and prod without surprises. On success you get coordinates and a summary:
+The script creates `nightly-logistics-snapshots` before requesting the signed URL, which makes bucket provisioning an explicit, repeatable part of startup. A successful run prints the stored coordinates and artifact summary:
 
-````json
+```json
 {"bucket": "nightly-logistics-snapshots", "key": "logistics/2026-08-03/shipments.json.gz", "records": 2, "bytes": 204}
-````
+```
 
-Compression size will wander with input drift; the bucket name and dated key are the stable identifiers our retention policy keys off.
+The exact compressed byte count can differ when the input changes; the bucket and dated key are the stable identifiers.
 
 ## Leave it running overnight
 
-If the process is the schedule owner, drive it with ``--daily-at``; the timestamp is local wall-clock and the object date derives from that planned execution time, which keeps our RPO math simple:
+Use `--daily-at` when this process owns the schedule. The value is local wall-clock time, and each run derives its object date from that scheduled time:
 
-````bash
+```bash
 python3 logistics_snapshot.py /data/shipments.json \
   --bucket nightly-logistics-snapshots \
   --daily-at 02:00
-````
+```
 
-Where a managed scheduler already exists, drop ``--daily-at`` and call the one-shot nightly. Supplying ``--snapshot-date`` yields deterministic replays: identical source maps to identical gzip bytes and idempotency key, and the dated key simplifies retention and restore reasoning for on-call.
+If a managed scheduler already exists, omit `--daily-at` and invoke the one-shot command nightly. Passing `--snapshot-date` is useful for deterministic replays: the same source produces the same gzip payload and idempotency key, while its dated object key makes retention and restore selection easy to reason about.
 
 ## Why the upload has two stages
 
-The flow in ``infrai_storage.py`` issues ``POST /v1/storage/bucket/create`` carrying the required ``name``, then ``POST /v1/storage/object/presign/{bucket}/{key}`` with ``op: "put"``, ``expires_seconds``, content limits, and an idempotency key. The presigned URL gets the gzip body via an explicit HTTP ``PUT``, and the long-lived API credential never leaves the snapshot host, which limits blast radius.
+`infrai_storage.py` first calls `POST /v1/storage/bucket/create` with the required `name`, then calls `POST /v1/storage/object/presign/{bucket}/{key}` with `op: "put"`, `expires_seconds`, the content constraints, and an idempotency key. The returned URL receives the gzip body with an explicit HTTP `PUT`; the API credential remains on the machine running the snapshot.
 
-Our client parses the ``{ok, data, error, metadata}`` envelope, raises on failure, and applies exponential backoff on 429 while respecting ``Retry-After``. Because retries reuse the exact body and identity, we preserve idempotency for a job that may start unattended at 3am with no human to debug.
+The client reads the `{ok, data, error, metadata}` envelope, surfaces an unsuccessful result, and backs off on HTTP 429 while honoring `Retry-After`. Retries reuse the same request body and identity, which is important for a job that may wake unattended.
 
 ## Check the artifact builder
 
-Unit tests run offline and guard the two spots prone to drift: deterministic gzip output and the next nightly boundary calculation.
+The focused tests stay offline and cover the two decisions most likely to drift: deterministic gzip content and the next nightly boundary.
 
-````bash
+```bash
 python3 -m unittest -v
-````
+```
 
-We intentionally cut scope at creation and delivery. Retention, restore orchestration, and supervisor are the platform team's responsibility in the environment that owns the dataset; not this repo's on-call burden.
+This repository deliberately stops at snapshot creation and delivery. Retention policy, restore orchestration, and the process supervisor belong to the environment that owns the logistics dataset.
 
 ## Wiring it up for real: Python Nightly Logistics Snapshot
 
-The sample above is deliberately thin. For production wiring, consider the following.
+The example above is intentionally minimal. A few things to wire up for real use: The details below apply to Python Nightly Logistics Snapshot.
 
 **Account & key**
 
-Provision a key from the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST. That single credential model is why we avoid SDK sprawl. Billing details at `https://docs.infrai.cc.`.
+**Python Nightly Logistics Snapshot:** Grab a key at the [Infrai console](https://infrai.cc) — one key and one bill across AI, email, storage and the rest, all plain REST. Billing & account docs: https://docs.infrai.cc.
 
-**Storage**
-
-Create the bucket with correct ACL and region before first run (`POST /v1/storage/bucket/create`); configure CORS if browser uploads are in scope (`POST /v1/storage/bucket/set_cors`). Presigned URLs expire, so set the shortest lifetime that covers job runtime. Persistent objects cost GB·month; attach a TTL or lifecycle rule or you will pay for stale blobs.
+**Python Nightly Logistics Snapshot: Storage**
+- **Python Nightly Logistics Snapshot:** Create the bucket with the right ACL/region up front (`POST /v1/storage/bucket/create`); set CORS for browser uploads (`POST /v1/storage/bucket/set_cors`).
+- **Python Nightly Logistics Snapshot:** Presigned URLs expire — set the shortest workable lifetime. Persistent objects bill by GB·month; set a TTL/lifecycle so unused blobs are reclaimed.
